@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw
 MODEL_ID = "openai/clip-vit-base-patch32"
 SAMPLE_FPS = 1.0
 BATCH = 16
+CROP = 0.6  # each corner crop keeps 60% of width and height, so crops overlap
 
 
 def load_model():
@@ -40,6 +41,19 @@ def pad_square(img):
     out = Image.new("RGB", (side, side))
     out.paste(img, ((side - img.width) // 2, (side - img.height) // 2))
     return out
+
+
+def make_views(img):
+    """Full frame plus four overlapping corner crops, so small objects get more pixels."""
+    w, h = img.size
+    cw, ch = round(w * CROP), round(h * CROP)
+    crops = [img.crop((x, y, x + cw, y + ch)) for y in (0, h - ch) for x in (0, w - cw)]
+    return [pad_square(v) for v in [img] + crops]
+
+
+def frame_scores(vectors, text):
+    """vectors: (frames, views, dim). A frame scores as its best view."""
+    return (vectors @ text).max(axis=1)
 
 
 def sample_frames(path):
@@ -81,14 +95,14 @@ def index(args):
             small.thumbnail((480, 270))
             small.save(out / thumb)
             records.append({"video_id": video.stem, "time_s": round(t, 3), "thumb": thumb})
-            batch.append(pad_square(img))
-            if len(batch) == BATCH:
+            batch.extend(make_views(img))
+            if len(batch) >= BATCH:
                 flush()
     flush()
-    np.save(out / "embeddings.npy", np.vstack(vectors))
+    np.save(out / "embeddings.npy", np.vstack(vectors).reshape(len(records), 5, -1))
     seconds = time.perf_counter() - start
     meta = {"model": MODEL_ID, "revision": revision, "device": device,
-            "sample_fps": SAMPLE_FPS, "frames_processed": len(records),
+            "sample_fps": SAMPLE_FPS, "frames_processed": len(records), "views_per_frame": 5, "crop": CROP,
             "indexing_seconds": round(seconds, 2), "records": records}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
@@ -108,7 +122,7 @@ def search(args):
     answers, tiles, latencies = [], [], []
     for q in queries:
         start = time.perf_counter()
-        scores = vectors @ encode_texts([q["text"]])[0]
+        scores = frame_scores(vectors, encode_texts([q["text"]])[0])
         best = int(scores.argmax())
         latencies.append((time.perf_counter() - start) * 1000)
         r = meta["records"][best]
